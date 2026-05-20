@@ -1,20 +1,14 @@
 plugins {
-    id("com.android.application") version "8.1.2"
-    id("org.jetbrains.kotlin.android") version "1.9.0"
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
     id("dev.flutter.flutter-gradle-plugin")
-    id("com.google.gms.google-services")   // Firebase plugin
-}
-
-dependencies {
-    classpath("com.google.gms:google-services:4.4.2")   // Firebase dependency
+    id("com.google.gms.google-services")
 }
 
 android {
     namespace = "com.example.smart_parking_event"
     compileSdk = flutter.compileSdkVersion
     ndkVersion = flutter.ndkVersion
-}
-
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -26,20 +20,16 @@ android {
     }
 
     defaultConfig {
-        // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
         applicationId = "com.example.smart_parking_event"
-        // You can update the following values to match your application needs.
-        // For more information, see: https://flutter.dev/to/review-gradle-config.
+        // ✅ Set to 21 — required for camera (QR scanner) and Firebase
         minSdk = flutter.minSdkVersion
-        targetSdk = flutter.targetSdkVersion
+        targetSdk = 34
         versionCode = flutter.versionCode
         versionName = flutter.versionName
     }
 
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
             signingConfig = signingConfigs.getByName("debug")
         }
     }

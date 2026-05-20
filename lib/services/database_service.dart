@@ -1,136 +1,223 @@
 import 'package:firebase_database/firebase_database.dart';
 import 'package:smart_parking_event/models/parking_slot.dart';
-import 'package:uuid/uuid.dart';
 
 class DatabaseService {
   final _db = FirebaseDatabase.instance.ref();
-  final _uuid = const Uuid();
 
-  /// ================= ENTRY REQUESTS =================
-
-  Stream<Map<String, dynamic>> getEntryRequests() {
-    return _db.child('entry_requests').onValue.map((event) {
-      final data = event.snapshot.value;
-      if (data == null) return {};
-      return Map<String, dynamic>.from(data as Map);
-    });
+  DatabaseService() {
+    FirebaseDatabase.instance.setPersistenceEnabled(true);
+    FirebaseDatabase.instance.ref().keepSynced(true);
   }
 
-  /// ================= ZONES =================
-
-  Stream<List<Map<String, dynamic>>> getZones() {
-    return _db.child('zones').onValue.map((event) {
-      final data = event.snapshot.value;
-      if (data == null) return [];
-      final map = Map<String, dynamic>.from(data as Map);
-      return map.entries.map((e) {
-        return {
-          'id': e.key,
-          'name': e.value['name'],
-          'total': e.value['totalSlots'],
-          'free': e.value['freeSlots'],
-        };
-      }).toList();
-    });
+  // ── Dashboard Stats ──────────────────────────────────────────
+  Future<Map<String, int>> getDashboardStats() async {
+    final snapshot = await _db.child('slots').get();
+    int total = 0, free = 0, occupied = 0;
+    for (var zone in snapshot.children) {
+      for (var slot in zone.children) {
+        total++;
+        final status = slot.child('status').value as String? ?? 'free';
+        if (status == 'free') free++; else occupied++;
+      }
+    }
+    return {'total': total, 'free': free, 'occupied': occupied};
   }
 
-  /// ================= APPROVE ENTRY =================
+  // ── Allocate Parking ─────────────────────────────────────────
+  Future<Map<String, String>> allocateParking(
+      String name, String phone, String vehicle) async {
+    final snapshot = await _db.child('slots').get();
+    String? selectedSlot, selectedZone;
 
-  Future<String?> approveEntry(
-      String requestId, String vehicle) async {
-    final zonesSnap = await _db.child('zones').get();
-    if (!zonesSnap.exists) return null;
-
-    final zones =
-        Map<String, dynamic>.from(zonesSnap.value as Map);
-
-    String? zoneId;
-    for (var z in zones.entries) {
-      if ((z.value['freeSlots'] ?? 0) > 0) {
-        zoneId = z.key;
-        break;
+    for (var zone in snapshot.children) {
+      for (var slot in zone.children) {
+        if ((slot.child('status').value as String? ?? 'free') == 'free') {
+          selectedSlot = slot.key;
+          selectedZone = zone.key;
+          await _db
+              .child('slots/$selectedZone/$selectedSlot')
+              .update({'status': 'occupied'});
+          break;
+        }
       }
+      if (selectedSlot != null) break;
     }
-    if (zoneId == null) return null;
 
-    final slotsSnap = await _db.child('slots/$zoneId').get();
-    final slots =
-        Map<String, dynamic>.from(slotsSnap.value as Map);
+    if (selectedSlot == null) throw Exception('No free slot available');
 
-    String? slotId;
-    for (var s in slots.entries) {
-      if (s.value['status'] == 'free') {
-        slotId = s.key;
-        break;
-      }
-    }
-    if (slotId == null) return null;
-
-    final sessionId = _uuid.v4();
-
-    await _db.child('sessions/$sessionId').set({
+    final ref = _db.child('sessions').push();
+    await ref.set({
+      'name': name,
+      'phone': phone,
       'vehicle': vehicle,
-      'zoneId': zoneId,
-      'slotId': slotId,
+      'slot': selectedSlot,
+      'zone': selectedZone,
       'status': 'active',
-      'entryTime': DateTime.now().millisecondsSinceEpoch,
+      'entryTime': DateTime.now().toIso8601String(),
     });
 
-    await _db.child('slots/$zoneId/$slotId').update({
-      'status': 'occupied',
-      'sessionId': sessionId,
-    });
-
-    await _db.child('zones/$zoneId/freeSlots')
-        .set(ServerValue.increment(-1));
-
-    await _db.child('entry_requests/$requestId').update({
-      'status': 'approved',
-      'sessionId': sessionId,
-      'slotId': slotId,
-    });
-
-    return sessionId;
+    return {
+      'sessionId': ref.key!,
+      'slot': selectedSlot,
+      'zone': selectedZone!,
+    };
   }
 
-  /// ================= EXIT =================
+  // ── Get session by ID (for QR scan) ─────────────────────────
+  Future<Map<String, dynamic>?> getSessionById(String sessionId) async {
+    final snapshot = await _db.child('sessions/$sessionId').get();
+    if (!snapshot.exists) return null;
+    final map = Map<String, dynamic>.from(
+        snapshot.value as Map<dynamic, dynamic>);
+    map['sessionId'] = sessionId;
+    return map;
+  }
 
-  Future<void> exitByVehicle(String vehicle) async {
-    final snap = await _db
-        .child('sessions')
-        .orderByChild('vehicle')
-        .equalTo(vehicle)
-        .get();
+  // ── Get active session by vehicle number ─────────────────────
+  Future<Map<String, dynamic>?> getSessionByVehicle(String vehicle) async {
+    final snapshot = await _db.child('sessions').get();
+    for (var child in snapshot.children) {
+      final v = child.child('vehicle').value as String?;
+      final s = child.child('status').value as String?;
+      if (v == vehicle && s == 'active') {
+        final map = Map<String, dynamic>.from(
+            child.value as Map<dynamic, dynamic>);
+        map['sessionId'] = child.key;
+        return map;
+      }
+    }
+    return null;
+  }
 
-    if (!snap.exists) return;
+  // ── Complete session by ID with bill ─────────────────────────
+  Future<void> completeSessionWithBill({
+    required String sessionId,
+    required double amount,
+  }) async {
+    final snapshot =
+        await _db.child('sessions/$sessionId').get();
+    if (!snapshot.exists) throw Exception('Session not found');
 
-    final sessions =
-        Map<String, dynamic>.from(snap.value as Map);
-    final entry = sessions.entries.first;
-
-    final sessionId = entry.key;
-    final data = entry.value;
-
-    final zoneId = data['zoneId'];
-    final slotId = data['slotId'];
+    final slotId = snapshot.child('slot').value as String?;
+    final zoneId = snapshot.child('zone').value as String?;
 
     await _db.child('sessions/$sessionId').update({
       'status': 'completed',
-      'exitTime': DateTime.now().millisecondsSinceEpoch,
+      'exitTime': DateTime.now().toIso8601String(),
+      'amountPaid': amount,
     });
 
-    await _db.child('slots/$zoneId/$slotId').update({
-      'status': 'free',
-      'sessionId': null,
-    });
-
-    await _db.child('zones/$zoneId/freeSlots')
-        .set(ServerValue.increment(1));
+    if (slotId != null && zoneId != null) {
+      await _db
+          .child('slots/$zoneId/$slotId')
+          .update({'status': 'free'});
+    }
   }
 
-  Future<void> completeSession(String code) async {}
+  // ── Complete exit by vehicle with bill ───────────────────────
+  Future<void> completeExitWithBill({
+    required String vehicle,
+    required double amount,
+  }) async {
+    final snapshot = await _db.child('sessions').get();
+    for (var child in snapshot.children) {
+      final v = child.child('vehicle').value as String?;
+      final s = child.child('status').value as String?;
+      if (v == vehicle && s == 'active') {
+        final slotId = child.child('slot').value as String?;
+        final zoneId = child.child('zone').value as String?;
 
-  Stream<List<ParkingSlot>>? getSlots(String zoneId) {}
+        await child.ref.update({
+          'status': 'completed',
+          'exitTime': DateTime.now().toIso8601String(),
+          'amountPaid': amount,
+        });
 
-  Future<void> initializeZones() async {}
+        if (slotId != null && zoneId != null) {
+          await _db
+              .child('slots/$zoneId/$slotId')
+              .update({'status': 'free'});
+        }
+        break;
+      }
+    }
+  }
+
+  // ── Complete exit by vehicle (no bill) ───────────────────────
+  Future<void> completeExit(String vehicle) async {
+    await completeExitWithBill(vehicle: vehicle, amount: 0);
+  }
+
+  // ── Complete session by ID (no bill) ────────────────────────
+  Future<void> completeSession(String sessionId) async {
+    await completeSessionWithBill(sessionId: sessionId, amount: 0);
+  }
+
+  // ── Get slots stream ─────────────────────────────────────────
+  Stream<List<ParkingSlot>> getSlots(String zoneId) {
+    return _db.child('slots/$zoneId').onValue.map((event) {
+      final data = event.snapshot.value as Map<dynamic, dynamic>?;
+      if (data == null) return [];
+      return data.entries.map((e) {
+        return ParkingSlot.fromMap(
+          e.key as String,
+          Map<dynamic, dynamic>.from(e.value as Map),
+        );
+      }).toList()
+        ..sort((a, b) => a.name.compareTo(b.name));
+    });
+  }
+
+  // ── Get all sessions ─────────────────────────────────────────
+  Future<List<Map<String, dynamic>>> getAllSessions() async {
+    final snapshot = await _db.child('sessions').get();
+    final sessions = <Map<String, dynamic>>[];
+    for (var child in snapshot.children) {
+      final map = Map<String, dynamic>.from(
+          child.value as Map<dynamic, dynamic>);
+      map['id'] = child.key;
+      sessions.add(map);
+    }
+    return sessions;
+  }
+
+  // ── Initialize zones ─────────────────────────────────────────
+  Future<void> initializeZones() async {
+    final zones = {
+      'ZoneA': {'name': 'Zone A', 'slots': 10},
+      'ZoneB': {'name': 'Zone B', 'slots': 10},
+      'ZoneC': {'name': 'Zone C', 'slots': 10},
+      'ZoneD': {'name': 'Zone D', 'slots': 10},
+    };
+    for (var entry in zones.entries) {
+      final zoneId = entry.key;
+      final slotCount = entry.value['slots'] as int;
+      final zoneName = entry.value['name'] as String;
+      await _db.child('zones/$zoneId').set({'name': zoneName});
+      for (int i = 1; i <= slotCount; i++) {
+        final slotId = '$zoneId-${i.toString().padLeft(2, '0')}';
+        await _db.child('slots/$zoneId/$slotId').set({
+          'name': slotId,
+          'status': 'free',
+        });
+      }
+    }
+  }
+
+  // ── Reset all slots ──────────────────────────────────────────
+  Future<void> resetAllSlots() async {
+    final snapshot = await _db.child('slots').get();
+    for (var zone in snapshot.children) {
+      for (var slot in zone.children) {
+        await _db
+            .child('slots/${zone.key}/${slot.key}')
+            .update({'status': 'free'});
+      }
+    }
+  }
+
+  // ── Clear all sessions ───────────────────────────────────────
+  Future<void> clearAllSessions() async {
+    await _db.child('sessions').remove();
+  }
 }
